@@ -24,7 +24,7 @@ dropped into `loras/refmods_plugin/minimax_h3/` here and used directly, and vice
 **Recommended: the inline panel on Wan2GP's own Media Generator page.** Once
 a MiniMax H3 Ref2VA model is selected there, an extra **"MiniMax H3 RefMods
 (inline)"** accordion appears (near the LoRAs Multipliers field). Pick up to
-9 image + 2 video mods with a strength each and hit *that page's own*
+9 image + 2 video mods with their two dials each and hit *that page's own*
 Generate button as usual -- every native field (resolution category/budget,
 frame count and its duration in seconds, steps, sampler, the full
 attention-mode list, memory profile, FPS override, output filename
@@ -98,7 +98,7 @@ instead of doing what you asked, with nothing else in the log to explain why
 ### The inline panel (Media Generator page)
 
 Select a MiniMax H3 Ref2VA model, then open the **"MiniMax H3 RefMods
-(inline)"** accordion. Pick mods, set strengths/copies, optionally a master
+(inline)"** accordion. Pick mods, set strength/influence/copies, optionally a master
 retention and a curve, then just use the page's own Generate button --
 nothing else to configure, nothing else changes. Selections here apply
 immediately and don't require a separate "Apply" step, and don't affect
@@ -325,8 +325,8 @@ of this document. This tab is kept as a simpler, self-contained fallback.
 A generation form covering the fields people tune most often: prompt,
 resolution, number of frames, seed, number of inference steps, flow shift,
 sampler, reference-image pixel budget, and up to 9 image-kind + 2 video-kind
-RefMod slots (mod +
-strength + copies), plus a master **retention** dial and an optional
+RefMod slots (mod + strength
++ influence + copies), plus a master **retention** dial and an optional
 strength **curve** under a small accordion. An **Advanced Mode** accordion
 adds:
 
@@ -749,6 +749,24 @@ hold RefMod latents, and those have no reason to survive the generation either.
 reference the way WanGP does when releasing a model, and asserts the pipeline
 is collected, for Ref2VA and FL2VA, single-phase and two-phase.
 
+## Which model extracts a mod
+
+The Extract tab's model picker lists every MiniMax H3 model that can encode a
+reference: Ref2VA and its pruned variant, MiniMax-H3-Image and its pruned
+variant, and P-H3-Image.
+
+The choice matters less than it looks. All of these share one VAE **encoder** --
+the image checkpoints re-tune the decoder and `post_quant_conv` and leave the
+encoder frozen -- so the same source gives the same mod whichever one does the
+encoding, and a mod extracted on any of them works on all of them. Pick
+whichever model you already have loaded and skip a model swap.
+
+The one real difference is **audio**: the image models are built with
+`audio_vae=None`, so they cannot encode an audio mod at all. Selecting an
+image model together with a reference audio file now says so straight away,
+and extraction refuses it with a message rather than failing mid-run. Extract
+audio mods on a Ref2VA model; the result is usable wherever audio is.
+
 ## MiniMax-H3-Image
 
 MiniMax's own image model on the H3 architecture: 6 fixed steps, no audio
@@ -880,6 +898,95 @@ This ports the FL2VA support from the
 [Refmod-Fork](https://github.com/jedsdead/Refmod-Fork) by jedsdead; the fork's
 other additions (per-mod size limits, phase-2 options, the Decompile tab,
 voice mods) are not included here.
+
+## Strength and Influence: two different dials
+
+Each visual mod row has two sliders, and they act on completely different
+things. They are independent: you can set either without touching the other.
+
+**Strength (0 to 2, default 1)** changes *what the reference contains*. It
+blends the stored latent toward a blurred copy of itself
+(`core.weighted_latent` / `_blur_latent`, factor 8 spatially). Below 1 the
+reference keeps its layout and colour but loses fine detail, so the model has
+less to copy -- useful when a mod is dragging texture, grain or a hairline
+across into the output. Above 1 it extrapolates past the original encode,
+sharpening beyond what was saved. What Strength does *not* do is tell the
+model to care less: a blurred reference is still a reference at full
+authority, and the model will faithfully reproduce the blur.
+
+**Influence (0 to 100, default 100)** changes *how much authority the
+reference carries*, and it is the one that behaves like a LoRA weight. It is
+not something this plugin invented: MiniMax H3 packs a reference into the same
+sequence as the target and gives every row a declared timestep, which is the
+model's trained "how much do I trust this row" channel. Condition rows
+normally take `VISUAL_COND_TIMESTEP` (0.999) -- essentially "this is clean,
+believe it". Influence lowers that for one reference: its rows are built as
+`timestep * latent + (1 - timestep) * noise`, and the DiT is told that same
+timestep, so attention discounts the row the way it was trained to discount a
+noisy one. At 100 nothing is changed at all and the model's default applies,
+exactly as before this dial existed.
+
+The dial is not the timestep itself, and the reason is worth knowing. What
+reaches attention scales with the signal-to-noise ratio of the row,
+`t / (1 - t)`, which is wildly non-linear near the top:
+
+| timestep t | signal:noise | cosine similarity to the clean row |
+|---|---|---|
+| 0.95 | 19.0 | 0.999 |
+| 0.90 | 9.0 | 0.994 |
+| 0.80 | 4.0 | 0.970 |
+| 0.70 | 2.3 | 0.919 |
+| 0.60 | 1.5 | 0.832 |
+| 0.50 | 1.0 | 0.707 |
+| 0.40 | 0.67 | 0.555 |
+| 0.30 | 0.43 | 0.394 |
+
+Anything above t = 0.8 is still a clean reference, and below t = 0.3 the row
+is noise and the reference is gone either way. Everything perceptible happens
+as the ratio crosses 1, around t = 0.5 -- which is also exactly where a
+flow-matching schedule puts sigma = 0.5, the point where structure is settled
+but detail is not. So the dial maps 0..99 linearly onto **t = 0.30 to 0.795**,
+0.005 per notch, and 100 means off:
+
+| dial | 100 | 99 | 80 | 60 | 50 | 40 | 20 | 0 |
+|---|---|---|---|---|---|---|---|---|
+| timestep | *off* | 0.795 | 0.70 | 0.60 | 0.55 | 0.50 | 0.40 | 0.30 |
+
+Up to v0.46.x the slider *was* the timestep, over 0.05 to 1.0. That spent 42%
+of its travel between 1.0 and 0.6, where almost nothing changes, and another
+26% below 0.3, where the reference is already gone. The dial now spends about
+40% of its travel on t = 0.6 to 0.4. `INFLUENCE_T_FLOOR` and
+`INFLUENCE_T_CEILING` in `patches.py` are the two constants to move if you
+want a different band. A selection saved by v0.46.x carries the old
+`influence` key and is still read on the old raw-timestep scale, so it keeps
+behaving as it did; the dial writes `influence_pct`.
+
+WanGP already does this for its own `input_video_strength`, which maps a user
+slider straight onto a condition timestep
+(`soft_anchor_timestep` in `pipeline.py`); this applies the same idea per
+reference, which WanGP never wired up.
+
+Both halves of an Influence below 100 always happen together, or neither does.
+Noising a row while telling the model it is clean does not give a weaker
+reference, it gives a corrupted one -- so `_condition_influence` builds the
+rows and records their spans in a single walk over the same latent list,
+counting rows from each latent's own shape. If anything about the line-up
+cannot be confirmed (remake mode renumbers the condition rows; a visual-latent
+count that doesn't match keyframes + references), it logs that and leaves every
+reference at the model's default. Strength is never affected by that
+fallback.
+
+Rough guide, though it is worth testing on your own mods: 100 for an identity
+you want held exactly; 60 to 40 is where the reference visibly starts losing
+arguments to the prompt and the scene; below ~20 it is a hint. Reports from
+testing put the clearest step between dial 60 and 40.
+
+Audio rows have no Influence slider. An audio condition row lives in
+`layout.audio_indices` and takes `AUDIO_COND_TIMESTEP`, while the row spans
+`build_row_timesteps` accepts index `layout.video_indices` -- there is no
+trained channel to carry it, so rather than offer a dial that does nothing the
+slider is hidden and the value dropped. Audio rows keep their Strength dial,
+which works as it always did.
 
 ## The two channels a RefMod feeds, and what each one's resolution control does
 
@@ -1017,8 +1124,11 @@ together without issue.
 
 ## Using a saved RefMod
 
-Each of the up to 9 image + 2 video slots in the picker is just a mod name
-and a **Strength** slider (0 to 2, default 1). That's the whole surface:
+Each of the up to 9 image + 2 video slots in the picker is a mod name plus
+two sliders: **Strength** (0 to 2, default 1), which changes how much detail
+the reference still holds, and **Influence** (0 to 100, default 100), which
+changes how much authority it carries -- see "Strength and Influence: two
+different dials" above. That's the whole surface:
 retention, curve, scramble-seed, and per-mod copies were part of earlier
 versions of this plugin and have since been removed -- in testing they
 added UI complexity without changing outcomes enough to be worth it for
@@ -1042,6 +1152,14 @@ verify, on your own machine, before relying on it:
   same image as a live reference -- they should look close to identical).
 - That mixing several mods, and the `retention`/curve controls, behave the
   way the tooltips describe.
+- What **Influence** actually looks like on your own mods. Its row
+  arithmetic is checked against WanGP's real `packing.py`
+  (`build_ref2va_packed_sequence` and `build_row_timesteps`), so a
+  reference's timestep is known to land on exactly its own rows and nowhere
+  else, and the rows are known to be built at the value the DiT is told. What
+  no test here can tell you is how a given model *responds* to a discounted
+  reference -- whether 0.7 reads as "a bit looser" or as "nearly gone"
+  depends on the checkpoint. Start at 1.0, then step down.
 - The console/log output during extraction and generation, if anything looks
   off -- every step in `patches.py` prints a `[H3RefMod] ...` line.
 

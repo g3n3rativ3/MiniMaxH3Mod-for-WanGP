@@ -232,12 +232,13 @@ def is_minimax_h3_refmod_capable(model_type, get_base_model_type_fn=None) -> boo
 class _RefModImageSentinel:
     """Stands in for a single-frame ("image kind") reference. Carries an
     already-encoded, already-weighted VAE latent [1, 24, 1, H, W]."""
-    __slots__ = ("latent", "hide_ref", "enc")
+    __slots__ = ("latent", "hide_ref", "enc", "influence")
 
     def __init__(self, latent: torch.Tensor):
         self.latent = latent
         self.hide_ref = False
         self.enc = None   # presentation payload: dict or None
+        self.influence = None   # condition timestep, or None for the model's default
 
     @property
     def dtype(self):
@@ -264,12 +265,13 @@ class _RefModVideoSentinel:
     [C, T, H, W] shape derived from the latent's own dims (undoing the video
     VAE's causal 4:1 temporal compression and 16x spatial downsampling), not
     real pixel data (there is none for a RefMod)."""
-    __slots__ = ("latent", "hide_ref", "enc")
+    __slots__ = ("latent", "hide_ref", "enc", "influence")
 
     def __init__(self, latent: torch.Tensor):
         self.latent = latent
         self.hide_ref = False
         self.enc = None   # presentation payload: dict or None
+        self.influence = None   # condition timestep, or None for the model's default
 
     @property
     def dtype(self):
@@ -328,12 +330,13 @@ class _RefModAudioSentinel:
     ``_prepare_audio_references`` itself to recognize this sentinel by
     ``isinstance`` *before* any of its tensor-vs-path logic runs sidesteps
     both problems -- see install_patches() below."""
-    __slots__ = ("latent", "hide_ref", "enc")
+    __slots__ = ("latent", "hide_ref", "enc", "influence")
 
     def __init__(self, latent: torch.Tensor):
         self.latent = latent
         self.hide_ref = False
         self.enc = None   # presentation payload: dict or None
+        self.influence = None   # condition timestep, or None for the model's default
 
     @property
     def dtype(self):
@@ -453,6 +456,11 @@ def _place_refmod_ref(pipeline_self, sentinel, refs, entry) -> None:
     position* (`zip(phase_2_refs, visual_refs)` copies each `kind` across),
     so both phases must end up in the same natural order -- which is why
     hidden entries are restored in place rather than appended at the end."""
+    # Ride the influence in the entry itself: _prepared_references and the
+    # layout signature both read named keys only, so an extra one is ignored,
+    # and this keeps the value with its reference instead of in a parallel
+    # index that could drift out of order.
+    entry = _with_influence(sentinel, entry)
     state = _gen_state(pipeline_self)
     if state["phase"] == 1:
         state["refs"] = refs
@@ -809,6 +817,22 @@ def install_patches() -> Optional[str]:
         def patched_prepare_condition_rows(self, visual_latents, audio_latents, generator, *args, **kwargs):
             _restore_hidden_refs(self, visual_latents, audio_latents)   # Ref2VA route
             _append_fl2va_rows(self, visual_latents, audio_latents)     # FL2VA route
+            # Influence: build each reference's condition rows at its own
+            # timestep, and record the spans so the DiT is told the same. Both
+            # halves live in _condition_influence; `keyframes` is the 4th
+            # positional parameter of the original.
+            if visual_latents:
+                _INFLUENCE["spans"] = ()
+            try:
+                if args:
+                    args = (_condition_influence(self, visual_latents, args[0]),) + tuple(args[1:])
+                else:
+                    kwargs["keyframes"] = _condition_influence(
+                        self, visual_latents, kwargs.get("keyframes", ()))
+            except Exception:
+                _INFLUENCE["spans"] = ()
+                _log("influence: could not set per-reference condition timesteps, so this pass "
+                     "keeps the model's default. Strength is unaffected:\n" + traceback.format_exc())
             return _orig_prepare_condition_rows(self, visual_latents, audio_latents, generator, *args, **kwargs)
         Pipeline._prepare_condition_rows = patched_prepare_condition_rows
     else:
@@ -1005,8 +1029,10 @@ def install_patches() -> Optional[str]:
             _clear_fl2va()                      # staged mod latents
             _ACTIVE["pipeline"] = previous_active   # restore, for a nested generate()
             _clear_gen_state(self)              # overflow latents from this call
+            _INFLUENCE["spans"] = ()            # this generation's reference row spans
 
     _install_fl2va_hooks(Pipeline)   # _encode_prompt, _prepare_control_rows, transformer forward
+    _install_influence_hook()        # _keyframe_timesteps -> build_row_timesteps
 
     Pipeline._add_image_reference = patched_add_image_reference
     Pipeline._add_video_reference = patched_add_video_reference
@@ -1199,11 +1225,12 @@ def _build_refmod_sentinels(pipeline_self, state_json, window_no, image_output):
     if window_mode not in (WINDOW_MODE_STILL, WINDOW_MODE_FULL, WINDOW_MODE_FIRST):
         window_mode = WINDOW_MODE_DEFAULT
 
-    loaded_rows = []  # (mod, strength, copies), one entry per selected row, in order
+    loaded_rows = []  # (mod, strength, copies, influence), one per selected row, in order
     for row in rows:
         name = row.get("mod")
         strength = float(row.get("strength", 1.0))
         copies = max(1, min(10, int(row.get("copies", 1))))
+        influence = _row_influence(row)
         if not name or strength <= 0.0:
             continue
         try:
@@ -1211,7 +1238,7 @@ def _build_refmod_sentinels(pipeline_self, state_json, window_no, image_output):
         except Exception as e:
             _log(f"could not load mod {name!r}, skipping ({e!r})")
             continue
-        loaded_rows.append((mod, strength, copies))
+        loaded_rows.append((mod, strength, copies, influence))
 
     if not loaded_rows:
         return None
@@ -1225,7 +1252,7 @@ def _build_refmod_sentinels(pipeline_self, state_json, window_no, image_output):
 
     image_sentinels, video_sentinels, audio_sentinels = [], [], []
     total_tokens = 0
-    for mod, strength, copies in loaded_rows:
+    for mod, strength, copies, influence in loaded_rows:
         eff = max(0.0, min(2.0, strength * retention))
         latent = mod.weighted_latent(eff, curve=curve)
         if latent is None:
@@ -1246,6 +1273,7 @@ def _build_refmod_sentinels(pipeline_self, state_json, window_no, image_output):
                     # One prompt entry per image, so a two-image mod really
                     # does become <Picture N> and <Picture N+1>.
                     sentinel.enc = _enc_item(mod, "image", j, eff)
+                    sentinel.influence = influence
                     image_sentinels.append(sentinel)
         elif mod.kind == "video":
             # Video-kind mods go through Wan2GP's own native reference-video
@@ -1264,12 +1292,14 @@ def _build_refmod_sentinels(pipeline_self, state_json, window_no, image_output):
                 # boundary; a single still cannot.
                 still = _RefModImageSentinel(latent[:, :, :1])
                 still.enc = _enc_as_still(_enc_item(mod, "video", 0, eff))
+                still.influence = influence
                 image_sentinels.append(still)
                 continue
             if copies > 1:
                 latent = latent.repeat(1, 1, copies, 1, 1)
             sentinel = _RefModVideoSentinel(latent)
             sentinel.enc = _enc_item(mod, "video", 0, eff)
+            sentinel.influence = influence
             video_sentinels.append(sentinel)
         else:  # "audio"
             # Same pattern as video-kind mods, one slot per mod (2 native
@@ -1279,6 +1309,12 @@ def _build_refmod_sentinels(pipeline_self, state_json, window_no, image_output):
             if copies > 1:
                 latent = latent.repeat(1, 1, 1, copies)
             sentinel = _RefModAudioSentinel(latent)
+            # No influence on audio, deliberately: an audio condition row sits
+            # in layout.audio_indices and takes AUDIO_COND_TIMESTEP, while the
+            # spans build_row_timesteps accepts index layout.video_indices.
+            # There is no trained channel to carry it, so the slider is hidden
+            # on audio rows and the value is dropped here rather than stored
+            # somewhere it could never act.
             # Audio prompt entries carry no pixels at all -- the label is the
             # whole thing -- so an audio mod always gets one.
             sentinel.enc = {"type": "audio"} if PROMPT_LABELS_FOR_REFMODS else None
@@ -1308,6 +1344,7 @@ def _build_refmod_sentinels(pipeline_self, state_json, window_no, image_output):
         for sentinel in video_sentinels:
             still = _RefModImageSentinel(sentinel.latent[:, :, :1])
             still.enc = _enc_as_still(sentinel.enc)
+            still.influence = sentinel.influence
             image_sentinels.append(still)
         _log(f"image output mode: {len(video_sentinels)} video-kind RefMod(s) converted to "
              f"still image references (first frame each) -- a reference video has no meaning "
@@ -1551,12 +1588,14 @@ def _stage_fl2va_refmods(pipeline_self, kwargs, state_json) -> bool:
         for sentinel in image_sentinels:
             latent = sized(sentinel.latent, "image", pass_no)
             visual.append(latent)
-            entries.append({"kind": "image", "latent_h": latent.shape[-2], "latent_w": latent.shape[-1]})
+            entries.append(_with_influence(sentinel,
+                {"kind": "image", "latent_h": latent.shape[-2], "latent_w": latent.shape[-1]}))
         for sentinel in video_sentinels:
             latent = sized(sentinel.latent, "video", pass_no)
             visual.append(latent)
-            entries.append({"kind": "video", "latent_t": latent.shape[2], "latent_h": latent.shape[-2],
-                            "latent_w": latent.shape[-1], "ref_audio_t": 0})
+            entries.append(_with_influence(sentinel,
+                {"kind": "video", "latent_t": latent.shape[2], "latent_h": latent.shape[-2],
+                 "latent_w": latent.shape[-1], "ref_audio_t": 0}))
         # Phase 2 reuses phase 1's audio rows, so every audio entry stays.
         for sentinel in audio_sentinels:
             entries.append({"kind": "audio", "ref_audio_t": sentinel.latent.shape[-1]})
@@ -1720,10 +1759,244 @@ def _install_fl2va_hooks(Pipeline) -> None:
                      f"transformer payload (pass {_FL2VA['pass_no']}) -- the reference-aware "
                      f"packer is now in use")
                 _fl2va_report(self, payload, video_x, audio_x)
+
         return _orig_forward(self, video_x, audio_x, sigma_video, sigma_audio, context, payload,
                              *args, **kwargs)
 
     Model.forward = patched_forward
+
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Influence: how much authority a reference carries
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# Strength (core.weighted_latent) blends a mod toward a blurred copy of
+# itself. That changes *what the reference says* -- how much fine detail it
+# carries -- but every downstream step still treats the result as a
+# full-authority reference. It is a content dial, not an influence dial.
+#
+# Influence is the other one, and the model has a trained channel for it.
+# Every condition row is built as
+#
+#     rows * timestep + noise * (1 - timestep)          (pipeline._prepare_condition_rows)
+#
+# with VISUAL_COND_TIMESTEP = MINIMAX_H3_KEYFRAME_NOISE_AUG = 0.999, and that
+# same timestep is *declared* to the DiT through build_row_timesteps, which
+# accepts arbitrary (start, stop, timestep) spans over layout.video_indices.
+# A lower timestep therefore means "this row is noisy, trust it less", which
+# the model already knows how to act on. WanGP uses exactly this for its own
+# strength slider on end images and injected frames:
+#
+#     soft_anchor_timestep = float(input_video_strength) if ... < VISUAL_COND_TIMESTEP
+#
+# It is simply never wired to *references*. This section wires it, which
+# takes two halves that must agree:
+#
+#   1. the row values   -> _prepare_condition_rows, by extending the
+#      `keyframes` list it indexes positionally against visual_latents;
+#   2. the declared timestep -> transformer._keyframe_timesteps, whose spans
+#      reach build_row_timesteps.
+#
+# Doing only (1) would noise a row and then tell the model it is clean. That
+# is not a weaker reference, it is a corrupted one -- so both are installed
+# together, or neither.
+#
+# Visual references only: audio condition rows take AUDIO_COND_TIMESTEP and
+# build_row_timesteps has no per-span mechanism for them.
+
+VISUAL_COND_TIMESTEP_DEFAULT = 0.999   # MINIMAX_H3_KEYFRAME_NOISE_AUG; the real one is read at runtime
+REF_INFLUENCE_KEY = "_h3refmod_influence"   # rides in the ref entry; _prepared_references ignores unknown keys
+
+# Spans for the reference rows of the generation currently inside forward().
+# Set by patched_forward, read by the _keyframe_timesteps patch, cleared in a
+# finally -- it holds plain numbers, never a pipeline (see _ACTIVE).
+# (start, stop, timestep) spans into layout.video_indices, recorded by
+# _condition_influence when it builds the condition rows and read by the
+# _keyframe_timesteps hook. One pass's worth: replaced at the next
+# _prepare_condition_rows, cleared when a generation ends.
+_INFLUENCE = {"spans": ()}
+
+
+def _visual_cond_timestep():
+    try:
+        from models.minimax_h3 import transformer as h3_transformer
+        return float(h3_transformer.VISUAL_COND_TIMESTEP)
+    except Exception:
+        return VISUAL_COND_TIMESTEP_DEFAULT
+
+
+def _as_influence(value):
+    """A panel value to a condition timestep, or None to leave the model's
+    default alone. Mirrors WanGP's own rule for input_video_strength: only
+    values below the default mean anything, and the value *is* the timestep.
+    Clamped above 0 because a timestep of 0 is pure noise, i.e. a reference
+    that carries nothing while still costing its tokens."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    default = _visual_cond_timestep()
+    if not (value < default):
+        return None
+    return max(0.05, min(value, default))
+
+
+INFLUENCE_PCT_OFF = 100     # the top of the dial: the model's own default
+INFLUENCE_T_FLOOR = 0.30    # below this a condition row is mostly noise
+INFLUENCE_T_CEILING = 0.80  # above this a row still holds ~97% of the reference
+
+
+def _influence_from_percent(value):
+    """The Influence dial (0..100) as a condition timestep, or None for off.
+
+    The dial deliberately is *not* the timestep itself. A condition row is
+    built as `t * latent + (1 - t) * noise`, so what reaches attention scales
+    with t / (1 - t): at t = 0.9 the reference still outweighs the noise 9 to
+    1, at t = 0.8 it is 4 to 1, and both of those read as a clean reference
+    (cosine similarity to the untouched row is 0.994 and 0.970). Everything
+    perceptible happens as that ratio approaches 1, around t = 0.5.
+
+    A dial that *was* the timestep therefore spent 42% of its travel between
+    1.0 and 0.6, where almost nothing changes, and another 26% below 0.3,
+    where the row is noise and the reference is gone either way. Mapping
+    0..99 linearly onto [0.30, 0.80] instead puts the whole travel in the
+    band that does something, at 0.005 of timestep per notch.
+    """
+    try:
+        pct = float(value)
+    except (TypeError, ValueError):
+        return None
+    if pct != pct or pct >= INFLUENCE_PCT_OFF:   # NaN, or the top of the dial
+        return None
+    span = (INFLUENCE_T_CEILING - INFLUENCE_T_FLOOR) / INFLUENCE_PCT_OFF
+    return INFLUENCE_T_FLOOR + max(0.0, pct) * span
+
+
+def _row_influence(row):
+    """One picker row's condition timestep. `influence_pct` is the current
+    0..100 dial; `influence` is the raw-timestep scale the dial used in
+    v0.46.x, still read so a selection saved then keeps behaving as it did."""
+    if not isinstance(row, dict):
+        return None
+    if row.get("influence_pct") is not None:
+        return _influence_from_percent(row.get("influence_pct"))
+    return _as_influence(row.get("influence"))
+
+
+def _with_influence(sentinel, entry):
+    """Same as _place_refmod_ref does for the Ref2VA route: keep a
+    sentinel's influence with its own reference entry."""
+    influence = getattr(sentinel, "influence", None)
+    return entry if influence is None else dict(entry, **{REF_INFLUENCE_KEY: float(influence)})
+
+
+def _latent_video_rows(latent, patch_size) -> int:
+    """Condition video rows one visual latent occupies, counted the way
+    packing.patchify_video_latents counts them: it collapses
+    (batch, channels, t, h, w) into batch * t//pt * h//ph * w//pw rows."""
+    shape = tuple(int(n) for n in latent.shape)
+    if len(shape) != 5:
+        raise TypeError(f"expected a (batch, channels, t, h, w) latent, got shape {shape}")
+    patch_t, patch_h, patch_w = (int(n) for n in patch_size)
+    return shape[0] * (shape[2] // patch_t) * (shape[3] // patch_h) * (shape[4] // patch_w)
+
+
+def _condition_influence(pipeline_self, visual_latents, keyframes):
+    """Both halves of Influence, from a single walk over the visual latents.
+
+    Returns an extended `keyframes` list, which makes _prepare_condition_rows
+    build each reference's rows at that reference's own condition timestep (it
+    reads the list positionally against visual_latents and only ever asks it
+    for "timestep"), and records the matching row spans in _INFLUENCE["spans"],
+    which is what the hook hands to build_row_timesteps so the DiT is told the
+    very same thing.
+
+    Both numbers come out of the same walk over the same list, counted from
+    each latent's own shape, so the rows that were noised and the rows declared
+    noisy cannot drift apart. When anything about the line-up cannot be
+    confirmed, neither half happens: a reference left at the model's default is
+    merely a reference at full authority, whereas a row built noisy and then
+    declared clean is a corrupted one."""
+    if not visual_latents:
+        return keyframes   # an audio-only rebuild: it touches no video row
+    refs = _active_refs(pipeline_self)
+    if not refs:
+        return keyframes
+    wanted = []
+    for ref in refs:
+        if not isinstance(ref, dict) or ref.get("kind") == "audio":
+            continue   # an audio reference holds no visual row to carry a timestep
+        wanted.append(_as_influence(ref.get(REF_INFLUENCE_KEY)))
+    if not any(timestep is not None for timestep in wanted):
+        return keyframes
+    kept = list(keyframes or ())
+    if getattr(pipeline_self, "remake_mode", None):
+        # Remake strips the keyframe rows back off cond_video_rows afterwards
+        # and drops the keyframes from the payload, which moves every row we
+        # would have recorded. Leave the references at the default instead.
+        _log("influence: remake mode renumbers the condition rows, so every reference keeps the "
+             "model's default condition timestep for this generation. Strength is unaffected.")
+        return keyframes
+    if len(kept) + len(wanted) != len(visual_latents):
+        _log(f"influence: {len(visual_latents)} visual latents but {len(kept)} keyframes + "
+             f"{len(wanted)} references -- cannot line them up, so every reference keeps the "
+             f"model's default condition timestep for this generation. Strength is unaffected.")
+        return keyframes
+    patch_size = pipeline_self.transformer.patch_size
+    extra, spans = [], []
+    offset = sum(_latent_video_rows(latent, patch_size) for latent in visual_latents[:len(kept)])
+    for timestep, latent in zip(wanted, visual_latents[len(kept):]):
+        rows = _latent_video_rows(latent, patch_size)
+        if timestep is None:
+            extra.append({})
+        else:
+            extra.append({"timestep": float(timestep)})
+            spans.append((offset, offset + rows, float(timestep)))
+        offset += rows
+    _INFLUENCE["spans"] = tuple(spans)
+    return kept + extra
+
+
+def _active_refs(pipeline_self):
+    """The reference entries of the pass being prepared, by whichever route
+    put them there."""
+    if _FL2VA["active"]:
+        return _FL2VA["entries2"] if _FL2VA["pass_no"] == 2 else _FL2VA["entries"]
+    state = _gen_state(pipeline_self)
+    return state.get("refs2") if state.get("phase") == 2 and state.get("refs2") else state.get("refs")
+
+
+_INFLUENCE_MARKER = "_h3refmod_influence_hook"
+
+
+def _install_influence_hook() -> None:
+    """Make transformer._keyframe_timesteps also report the reference spans.
+
+    build_row_timesteps applies these spans right after it fills in the default
+    condition timestep, so a reference's own timestep lands on exactly its own
+    rows. The spans are recorded by _condition_influence, which is the same
+    walk that built those rows, and they hold for every denoising step of the
+    pass -- as the native soft keyframes do, whose timestep is fixed too."""
+    try:
+        from models.minimax_h3 import transformer as h3_transformer
+    except Exception as e:
+        _log(f"could not reach the transformer module ({e!r}); the Influence slider will have no "
+             f"effect. Strength is unaffected.")
+        return
+    if getattr(h3_transformer._keyframe_timesteps, _INFLUENCE_MARKER, False):
+        return
+    _orig_keyframe_timesteps = h3_transformer._keyframe_timesteps
+
+    @functools.wraps(_orig_keyframe_timesteps)
+    def patched_keyframe_timesteps(keyframes, rows_per_frame):
+        spans = list(_orig_keyframe_timesteps(keyframes, rows_per_frame))
+        spans.extend(_INFLUENCE["spans"])
+        return spans
+
+    setattr(patched_keyframe_timesteps, _INFLUENCE_MARKER, True)
+    h3_transformer._keyframe_timesteps = patched_keyframe_timesteps
+    _log("influence: hooked _keyframe_timesteps so a RefMod's condition timestep reaches the DiT")
 
 
 

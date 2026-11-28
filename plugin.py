@@ -341,14 +341,45 @@ def _format_ref_counter(row_pairs):
            f"{note}")
 
 
+# Which models can encode a mod. Every MiniMax H3 model shares one VAE
+# *encoder* -- the image checkpoints re-tune the decoder and post_quant_conv
+# only -- so a mod comes out the same whichever of these does the encoding,
+# and the choice is really about which model you already have loaded.
+#
+# The image models cannot encode *audio*: they are built with audio_vae=None,
+# which patches.py refuses up front with a message rather than crashing.
+EXTRACT_BASE_MODEL_TYPES = [
+    "minimax_h3_ref2va", "minimax_h3_ref2va_pruned",
+    "minimax_h3_image", "minimax_h3_image_pruned",   # MiniMax-H3-Image (v19.29+)
+    "minimax_p_h3_image",                            # P-H3-Image, renamed in v19.29
+]
+# Base types with no audio VAE. "minimax_h3_image" is P-H3-Image on a WanGP
+# older than v19.29 and MiniMax-H3-Image on a newer one; either way it is an
+# image model with no audio, so the one list covers both namings.
+IMAGE_BASE_MODEL_TYPES = ("minimax_h3_image", "minimax_h3_image_pruned", "minimax_p_h3_image")
+
+
 def _model_choices(api_session):
     try:
-        records = api_session.list_model_defs(
-            base_model_type=["minimax_h3_ref2va", "minimax_h3_ref2va_pruned"])
+        records = api_session.list_model_defs(base_model_type=EXTRACT_BASE_MODEL_TYPES)
     except Exception as e:
-        print(f"[H3RefMod] could not list MiniMax H3 Ref2VA models: {e!r}")
+        print(f"[H3RefMod] could not list MiniMax H3 models: {e!r}")
         records = []
     return [(r.get("name") or r.get("model_type"), r.get("model_type")) for r in records]
+
+
+def _is_image_model_choice(api_session, model_type):
+    """Whether the selected model is one of the image ones (no audio VAE).
+    Asks WanGP for the model's base type, so a finetune under any name is
+    classified correctly; falls back to the name itself."""
+    if not model_type:
+        return False
+    base = ""
+    try:
+        base = str((api_session.get_model_def(model_type) or {}).get("architecture") or "")
+    except Exception:
+        pass
+    return (base or str(model_type)).startswith(IMAGE_BASE_MODEL_TYPES)
 
 
 DEFAULT_MODEL_TYPE = "minimax_h3_ref2va_pruned"  # "MiniMax H3 Ref2VA Pruned 20B"
@@ -423,7 +454,7 @@ class MiniMaxH3RefModsPlugin(WAN2GPPlugin):
     def __init__(self):
         super().__init__()
         self.name = PlugIn_Name
-        self.version = "0.44.0"
+        self.version = "0.47.0"
         self.description = ("No-training reference mods for MiniMax H3: compress a reference "
                             "into a small file once, reuse it at any strength without "
                             "re-encoding it every generation.")
@@ -542,10 +573,11 @@ class MiniMaxH3RefModsPlugin(WAN2GPPlugin):
             rows = []
             n_rows = IMAGE_ROWS + VIDEO_ROWS + AUDIO_ROWS
             for i in range(n_rows):
-                mdd, strength = vals[i * 2], vals[i * 2 + 1]
+                mdd, strength, influence = vals[i * 3], vals[i * 3 + 1], vals[i * 3 + 2]
                 if mdd and mdd != NONE_CHOICE and strength > 0:
-                    rows.append({"mod": mdd, "strength": float(strength)})
-            extra = list(vals[n_rows * 2:])
+                    rows.append({"mod": mdd, "strength": float(strength),
+                                 "influence_pct": float(influence)})
+            extra = list(vals[n_rows * 3:])
             payload = {"rows": rows, "retention": 1.0, "scramble_seed": -1, "curve": None,
                        **_panel_options(extra)}
             if not isinstance(state, dict):
@@ -618,21 +650,28 @@ class MiniMaxH3RefModsPlugin(WAN2GPPlugin):
                 mdd = gr.Dropdown(choices=_mod_choices("image"), value=NONE_CHOICE,
                                   label=f"Image Mod {i + 1}", scale=3)
                 strength = gr.Slider(0.0, 2.0, value=1.0, step=0.01, label="Strength", scale=2)
-                mod_rows.append((mdd, strength))
+                influence = gr.Slider(0, 100, value=100, step=1, label="Influence", scale=2)
+                mod_rows.append((mdd, strength, influence))
         gr.Markdown(f"**Video RefMods** (up to {VIDEO_ROWS}; leave a row on `{NONE_CHOICE}` to skip it)")
         for i in range(VIDEO_ROWS):
             with gr.Row():
                 mdd = gr.Dropdown(choices=_mod_choices("video"), value=NONE_CHOICE,
                                   label=f"Video Mod {i + 1}", scale=3)
                 strength = gr.Slider(0.0, 2.0, value=1.0, step=0.01, label="Strength", scale=2)
-                mod_rows.append((mdd, strength))
+                influence = gr.Slider(0, 100, value=100, step=1, label="Influence", scale=2)
+                mod_rows.append((mdd, strength, influence))
         gr.Markdown(f"**Audio RefMods** (up to {AUDIO_ROWS}; leave a row on `{NONE_CHOICE}` to skip it)")
         for i in range(AUDIO_ROWS):
             with gr.Row():
                 mdd = gr.Dropdown(choices=_mod_choices("audio"), value=NONE_CHOICE,
                                   label=f"Audio Mod {i + 1}", scale=3)
                 strength = gr.Slider(0.0, 2.0, value=1.0, step=0.01, label="Strength", scale=2)
-                mod_rows.append((mdd, strength))
+                # Audio references take AUDIO_COND_TIMESTEP and build_row_timesteps
+                # has no per-span mechanism for them, so there is no influence to
+                # set here. Kept as a hidden placeholder so every row has the same
+                # three widgets and the readers below can use one stride.
+                influence = gr.Slider(0, 100, value=100, step=1, label="Influence", scale=2, visible=False)
+                mod_rows.append((mdd, strength, influence))
 
         picker_outputs = [folder_dd] + [r[0] for r in mod_rows]
         # The current selections are passed in as well so switching folders
@@ -647,7 +686,7 @@ class MiniMaxH3RefModsPlugin(WAN2GPPlugin):
 
         def update_counter(*vals):
             n = len(mod_rows)
-            pairs = [(vals[i * 2], vals[i * 2 + 1]) for i in range(n)]
+            pairs = [(vals[i * 3], vals[i * 3 + 1]) for i in range(n)]
             return _format_ref_counter(pairs)
 
         row_widgets = [c for row in mod_rows for c in row]
@@ -713,6 +752,7 @@ class MiniMaxH3RefModsPlugin(WAN2GPPlugin):
                    "with images/video is refused with a clear error rather than mixed. Always "
                    "extracted at full fidelity; 'Mode' above doesn't apply to audio.*")
         audio_duration_warning = gr.Markdown("")
+        image_model_audio_note = gr.Markdown("", visible=False)
         remove_background_images_ref = gr.Dropdown(
             choices=[("Keep Backgrounds behind all Reference Images", 0),
                     ("Remove Background behind People / Objects", 1)],
@@ -797,6 +837,22 @@ class MiniMaxH3RefModsPlugin(WAN2GPPlugin):
 
         mode.change(fn=update_mode_controls, inputs=[mode],
                     outputs=[pool_h, pool_w, identity, encode_mode_note], queue=False)
+
+        def update_image_model_note(model_type, audio_path):
+            # The image models are built with audio_vae=None, so they cannot
+            # encode audio at all. Say so as soon as the pair is selected,
+            # rather than letting Extract fail on it.
+            if not (audio_path and _is_image_model_choice(api_session, model_type)):
+                return gr.update(visible=False, value="")
+            return gr.update(visible=True, value=(
+                "⚠️ **The selected model cannot extract an audio mod.** MiniMax-H3-Image and "
+                "P-H3-Image generate still images and are built without an audio VAE, so there "
+                "is nothing to encode the audio with. Pick a Ref2VA model above for this one -- "
+                "the resulting mod works on every MiniMax H3 model all the same."))
+
+        for w in (model_dd, ref_audio):
+            w.change(fn=update_image_model_note, inputs=[model_dd, ref_audio],
+                     outputs=[image_model_audio_note], queue=False)
 
         def update_audio_duration_warning(audio_path, current_seconds):
             if not audio_path:
@@ -1143,10 +1199,12 @@ class MiniMaxH3RefModsPlugin(WAN2GPPlugin):
             rows = []
             n_rows = IMAGE_ROWS + VIDEO_ROWS + AUDIO_ROWS
             for i in range(n_rows):
-                mdd, strength = row_values[i * 2], row_values[i * 2 + 1]
+                mdd, strength, influence = (row_values[i * 3], row_values[i * 3 + 1],
+                                            row_values[i * 3 + 2])
                 if mdd and mdd != NONE_CHOICE and strength > 0:
-                    rows.append({"mod": mdd, "strength": float(strength)})
-            extra = list(row_values[n_rows * 2:])
+                    rows.append({"mod": mdd, "strength": float(strength),
+                                 "influence_pct": float(influence)})
+            extra = list(row_values[n_rows * 3:])
             state_payload = {"rows": rows, "retention": 1.0, "scramble_seed": -1, "curve": None,
                              **_panel_options(extra)}
 
@@ -1216,12 +1274,16 @@ class MiniMaxH3RefModsPlugin(WAN2GPPlugin):
             if self._patch_error:
                 gr.Markdown(f"⚠️ **RefMods could not hook into MiniMax H3**: {self._patch_error}")
             gr.Markdown(f"## {PlugIn_Name}\n"
-                       "No-training reference mods for MiniMax H3 Ref2VA. See the README bundled "
+                       "No-training reference mods for MiniMax H3. See the README bundled "
                        "with this plugin for how the mechanism works and its current limitations.")
             model_choices = _model_choices(api_session)
             model_dd = gr.Dropdown(
-                label="MiniMax H3 Ref2VA model (used for Extract and Generate below)",
-                choices=model_choices, value=_default_model_choice(model_choices))
+                label="MiniMax H3 model (used for Extract and Generate below)",
+                choices=model_choices, value=_default_model_choice(model_choices),
+                info="Whose VAE encodes the reference. All MiniMax H3 models share one VAE "
+                     "encoder, so the mod comes out the same either way -- pick whichever you "
+                     "already have loaded to avoid a model swap. The image models (H3-Image, "
+                     "P-H3-Image) have no audio VAE and cannot extract an audio mod.")
             with gr.Row():
                 refresh_models_btn = gr.Button("Refresh model list", size="sm")
                 diagnose_btn = gr.Button("Check setup for this model", size="sm")
