@@ -38,6 +38,7 @@ from shared.utils.plugins import WAN2GPPlugin
 
 from . import core, storage
 from .patches import (EXTRACT_WRAPPER_KEY, SETTING_GENERATE, STASH_KEY, install_patches,
+                      install_custom_settings_passthrough,
                       install_get_model_settings_patch, install_prepare_inputs_dict_patch,
                       is_minimax_h3_ref2va, is_minimax_h3_refmod_capable)
 
@@ -121,18 +122,34 @@ def _diagnose(api_session, model_type, patch_error):
         lines.append("✅ Pipeline patched (extraction / injection hooks are active).")
     try:
         model_def = api_session.get_model_def(model_type) or {}
-        declared_ids = {s.get("id") for s in (model_def.get("custom_settings") or []) if isinstance(s, dict)}
-        missing = [sid for sid in (SETTING_GENERATE,) if sid not in declared_ids]
-        if missing:
-            lines.append(f"❌ This model does NOT declare {missing} under custom_settings -- RefMods will "
-                         f"silently no-op for it (a real generation will run instead of an extraction, or "
-                         f"without the mods applied). Check the terminal log for '[H3RefMod]' lines at "
-                         f"Wan2GP startup -- the model-definition patch did not take effect for "
-                         f"'{model_type}'.")
+        from . import patches as _p
+        declared = [s for s in (model_def.get("custom_settings") or []) if isinstance(s, dict)]
+        declared_ids = {s.get("id") for s in declared}
+        passthrough = getattr(_p.install_custom_settings_passthrough,
+                              _p._PASSTHROUGH_MARKER, False)
+        if passthrough:
+            lines.append("✅ RefMod payloads survive task submission "
+                         "(collect_custom_settings_from_inputs is patched, so the selection is "
+                         "carried through Wan2GP's validation without needing a custom-settings "
+                         "slot).")
+        elif SETTING_GENERATE in declared_ids:
+            lines.append(f"⚠️ The passthrough is NOT installed, but '{model_type}' does declare "
+                         f"{SETTING_GENERATE} in one of its {len(declared)} custom-settings slots, "
+                         f"so payloads should still survive. Check the terminal log for "
+                         f"'[H3RefMod] ERROR' at Wan2GP startup.")
         else:
-            lines.append(f"✅ '{model_type}' declares both custom_settings ids -- RefMod payloads will "
-                         f"survive task submission (both this plugin's own Generate tab and, "
-                         f"combined with the check below, the inline panel).")
+            lines.append(f"❌ RefMods will silently no-op for '{model_type}': the passthrough is not "
+                         f"installed and no custom-settings slot is declared, so Wan2GP drops the "
+                         f"selection when the task is queued. Check the terminal log for "
+                         f"'[H3RefMod] ERROR' lines at startup and please report it.")
+        if SETTING_GENERATE in declared_ids:
+            lines.append(f"✅ '{model_type}' also holds a declared slot ({len(declared)} of "
+                         f"{_p._CUSTOM_SETTINGS_MAX} used) -- a second, independent route.")
+        else:
+            lines.append(f"ℹ️ No slot claimed on '{model_type}' ({len(declared)} of "
+                         f"{_p._CUSTOM_SETTINGS_MAX} used by the model and other plugins). That is "
+                         f"expected and not a problem: the passthrough above is what matters, and "
+                         f"leaving the slot free keeps other plugins' settings working.")
     except Exception as e:
         lines.append(f"⚠️ Could not read the model definition for '{model_type}': {e!r}")
     try:
@@ -454,7 +471,7 @@ class MiniMaxH3RefModsPlugin(WAN2GPPlugin):
     def __init__(self):
         super().__init__()
         self.name = PlugIn_Name
-        self.version = "0.47.0"
+        self.version = "0.48.0"
         self.description = ("No-training reference mods for MiniMax H3: compress a reference "
                             "into a small file once, reuse it at any strength without "
                             "re-encoding it every generation.")
@@ -470,6 +487,7 @@ class MiniMaxH3RefModsPlugin(WAN2GPPlugin):
         self.request_global("get_state_model_type")
         self.request_global("get_model_settings")
         self.request_global("get_base_model_type")
+        self.request_global("collect_custom_settings_from_inputs")
         self.add_tab(tab_id=PlugIn_Id, label=PlugIn_Name, component_constructor=self.create_ui)
         self.insert_after(target_component_id="loras_multipliers",
                           new_component_constructor=self._build_inline_refmods_section)
@@ -491,6 +509,19 @@ class MiniMaxH3RefModsPlugin(WAN2GPPlugin):
             return {}  # Wan2GP appears to call post_ui_setup more than once at startup;
                       # everything below is safe to repeat but noisy/wasteful, so skip it.
         self._post_ui_setup_done = True
+
+        # This is what actually carries a RefMod selection through task
+        # submission. Wan2GP caps a model at 5 custom settings and truncates
+        # the rest, so a declared slot is no longer something this plugin can
+        # count on having; see install_custom_settings_passthrough.
+        err = install_custom_settings_passthrough(
+            getattr(self, "collect_custom_settings_from_inputs", None), self.set_global)
+        if err:
+            print(f"[H3RefMod] ERROR: {err} Use 'Check setup for this model' in the plugin tab, "
+                  f"and please report this.")
+        else:
+            print("[H3RefMod] RefMod selections now survive task submission whatever else "
+                  "declares custom settings (collect_custom_settings_from_inputs patched)")
 
         refresh = getattr(self, "refresh_model_defs", None)
         if callable(refresh):

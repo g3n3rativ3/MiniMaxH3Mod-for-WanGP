@@ -406,6 +406,50 @@ place to look, and disabling the plugin removes the patch entirely (nothing
 is written to disk). The plugin's own Extract/Library/Generate tab does not
 depend on this patch at all and is unaffected either way.
 
+## How the RefMod payload reaches generate() (and the 5-slot trap)
+
+A RefMod selection travels to `pipeline.generate()` inside the task's
+`custom_settings` dict, under the key `h3_refmod_state`. Getting it there is
+less obvious than it sounds.
+
+Wan2GP rebuilds that dict on its way into the queue.
+`collect_custom_settings_from_inputs(model_def, inputs)` walks the model's
+*declared* custom settings and keeps only those, and its callers assign the
+rebuilt dict straight back over `inputs["custom_settings"]` --
+`validate_settings` (and so `process_prompt_and_add_tasks`), `validate_edit`
+and `validate_task` all do. An undeclared key is dropped silently: no error
+anywhere, and `generate()` just runs an ordinary render.
+
+Up to v0.47.0 this plugin survived that by declaring a setting of its own on
+MiniMax H3's model definition. That works only while a slot is free. A model
+may declare at most `CUSTOM_SETTINGS_MAX` = 5 (`wgp.py`, and again in
+`shared/extra_settings.py`), `get_model_custom_settings` truncates the rest
+with `custom_settings[:MAX]`, and the cap exists because Wan2GP's form builds
+exactly five sets of components. On Wan2GP 20.21 MiniMax H3 declares its own
+mask denoising mode, audio refinement, the two excerpt positions and **Veda
+Full Attention Layers** -- five on its own -- and other H3 plugins add more.
+This plugin's declaration landed sixth, was cut, and every RefMod selection
+was then dropped at submission. v0.47.0 and earlier printed a warning about
+this at startup; that warning meant RefMods really were being ignored on the
+Media Generator page.
+
+Since v0.48.0 the declaration is not what carries the payload.
+`install_custom_settings_passthrough` wraps
+`collect_custom_settings_from_inputs` (requested and replaced through
+Wan2GP's own `request_global` / `set_wgp_global` plugin API, so the binding
+that `validate_settings` resolves is the patched one): the original runs
+untouched, and afterwards this plugin's own keys are copied back from the
+inputs. Nothing is declared, nothing can be truncated, and no extra text box
+appears on Wan2GP's form. A validation error from the original is passed
+through unchanged, so a bad value is still rejected and the payload is not
+smuggled past a rejection.
+
+The slot is still claimed, but only when one is genuinely spare
+(`len(existing) + 1 <= CUSTOM_SETTINGS_MAX`): a second, independent route on
+installs that have room, and on a full install it is left to the models and
+plugins that need one. "Check setup for this model" in the plugin tab reports
+which routes are live.
+
 ## How the RefMod injection itself works (for anyone auditing this)
 
 Wan2GP's `MiniMaxH3Pipeline.generate()` builds a `refs` list (kind/shape

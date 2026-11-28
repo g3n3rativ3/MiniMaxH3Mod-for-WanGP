@@ -68,7 +68,7 @@ from . import core, storage
 SETTING_GENERATE = "h3_refmod_state"     # custom_settings key: mods to inject into a real render
 SETTING_EXTRACT = "h3_refmod_extract"    # legacy custom_settings key, still read for queued tasks
 EXTRACT_WRAPPER_KEY = "__h3refmod_extract__"  # extraction spec carried inside SETTING_GENERATE
-_CUSTOM_SETTINGS_MAX_GUESS = 5           # Wan2GP's own CUSTOM_SETTINGS_MAX, for the warning below
+_CUSTOM_SETTINGS_MAX = 5                 # Wan2GP's own CUSTOM_SETTINGS_MAX (wgp.py / shared/extra_settings.py)
 STASH_KEY = "_h3refmod_selection"        # key inside the session `state` dict for the inline panel
 FPS_ASSUMED_FOR_DURATION_ESTIMATE = 24   # matches plugin.py's own constant of the same name --
                                          # MiniMax H3's own default fps, used only to turn a
@@ -602,14 +602,23 @@ def _install_model_def_patch() -> None:
 
     _orig_query_model_def = FamilyHandler.query_model_def
 
-    # ONE declared slot, not two. Wan2GP keeps only the first
-    # CUSTOM_SETTINGS_MAX (5) custom settings of a model
-    # (get_model_custom_settings truncates with `custom_settings[:MAX]`), and
-    # MiniMax H3 Ref2VA now declares four of its own (Mask Denoising Mode,
-    # Audio Refinement, plus the two excerpt-position settings). Declaring two
-    # here made six, so the last one -- the extraction job -- was silently
-    # dropped and an extraction ran as an ordinary generation instead.
-    # Extraction jobs now travel inside this same slot (see EXTRACT_WRAPPER_KEY).
+    # ONE declared slot, not two, and only when one is actually free.
+    #
+    # Wan2GP keeps only the first CUSTOM_SETTINGS_MAX (5) custom settings of a
+    # model -- get_model_custom_settings truncates with
+    # `custom_settings[:MAX]` -- and between MiniMax H3's own settings (mask
+    # denoising mode, audio refinement, the two excerpt positions, Veda full
+    # attention layers) and the other H3 plugins, those five are often already
+    # taken. A sixth declaration is not rejected, it is silently cut, and then
+    # every RefMod selection is dropped on task submission.
+    #
+    # So the declaration is no longer what makes the payload survive: the
+    # passthrough on collect_custom_settings_from_inputs does
+    # (install_custom_settings_passthrough, below). The slot is claimed only
+    # if one is spare, as a belt-and-braces second route on installs that have
+    # room for it; otherwise it is left to the models and plugins that need
+    # one. Extraction jobs travel inside this same key either way (see
+    # EXTRACT_WRAPPER_KEY).
     extra_settings = [
         {"id": SETTING_GENERATE, "name": "H3RefModState",
          "label": "RefMods selection (managed by the MiniMax H3 RefMods plugin -- leave blank)",
@@ -623,20 +632,86 @@ def _install_model_def_patch() -> None:
             existing = result.get("custom_settings")
             existing = list(existing) if isinstance(existing, list) else []
             existing_ids = {e.get("id") for e in existing if isinstance(e, dict)}
-            merged = existing + [s for s in extra_settings if s["id"] not in existing_ids]
-            result["custom_settings"] = merged
-            # Loud warning rather than another silent drop if Wan2GP ever
-            # declares enough of its own settings to push ours past the cap.
-            if len(merged) > _CUSTOM_SETTINGS_MAX_GUESS and not getattr(patched_query_model_def, "_warned", False):
-                patched_query_model_def._warned = True
-                _log(f"warning: this model declares {len(merged)} custom settings and Wan2GP keeps "
-                     f"only the first {_CUSTOM_SETTINGS_MAX_GUESS}; RefMods may be ignored. "
-                     f"Please report this -- the plugin needs to claim its slot differently.")
+            wanted = [s for s in extra_settings if s["id"] not in existing_ids]
+            if wanted and len(existing) + len(wanted) > _CUSTOM_SETTINGS_MAX:
+                # No spare slot: taking one would push somebody else's setting
+                # past the cap, and ours would be the one cut anyway.
+                if not getattr(patched_query_model_def, "_noted", False):
+                    patched_query_model_def._noted = True
+                    _log(f"this model already declares {len(existing)} of Wan2GP's "
+                         f"{_CUSTOM_SETTINGS_MAX} custom settings, so no slot is claimed for the "
+                         f"RefMod payload; it travels through custom-settings validation instead. "
+                         f"Nothing to do -- 'Check setup for this model' in the plugin tab "
+                         f"confirms it.")
+            else:
+                result["custom_settings"] = existing + wanted
         return result
 
     FamilyHandler.query_model_def = patched_query_model_def
     setattr(FamilyHandler, _MODEL_DEF_PATCH_MARKER, True)
-    _log("declared the h3_refmod_state custom setting on MiniMax H3's model definition")
+    _log("watching MiniMax H3's model definition, to claim a custom-settings slot for the "
+         "RefMod payload if one is spare")
+
+
+_PASSTHROUGH_MARKER = "_h3refmod_passthrough_installed"
+_PASSTHROUGH_KEYS = (SETTING_GENERATE, SETTING_EXTRACT)
+
+
+def install_custom_settings_passthrough(orig_collect, set_global):
+    """Carry the RefMod payload through Wan2GP's custom-settings validation.
+
+    ``collect_custom_settings_from_inputs`` rebuilds a task's
+    ``custom_settings`` dict from the model's *declared* settings alone, and
+    its callers assign the rebuilt dict straight back over
+    ``inputs["custom_settings"]`` -- ``validate_settings`` (so
+    ``process_prompt_and_add_tasks``), ``validate_edit`` and ``validate_task``
+    all do. An undeclared key is therefore dropped before the task is ever
+    queued, with no error anywhere: generate() simply runs an ordinary render.
+
+    Declaring a setting is how this plugin used to survive that, but a model
+    may declare at most CUSTOM_SETTINGS_MAX (5) and the rest are truncated
+    away, so on an install with several MiniMax H3 plugins ours was the one
+    cut. The payload is now carried through the rebuild instead: the original
+    runs untouched and our own keys are copied back from the inputs
+    afterwards. No slot is needed, nothing can be truncated, and no extra text
+    box appears on Wan2GP's own form.
+
+    Returns None on success, or a message saying what is wrong.
+    """
+    if not callable(orig_collect):
+        return ("Wan2GP did not expose collect_custom_settings_from_inputs, so a RefMod selection "
+                "cannot survive task submission. RefMods will be silently ignored.")
+    if not callable(set_global):
+        return ("Wan2GP did not expose set_wgp_global, so the custom-settings passthrough could "
+                "not be installed. RefMods will be silently ignored.")
+    if getattr(orig_collect, _PASSTHROUGH_MARKER, False):
+        setattr(install_custom_settings_passthrough, _PASSTHROUGH_MARKER, True)
+        return None
+
+    @functools.wraps(orig_collect)
+    def patched_collect(model_def, inputs, *args, **kwargs):
+        parsed, error = orig_collect(model_def, inputs, *args, **kwargs)
+        if error is not None:
+            return parsed, error
+        try:
+            existing = inputs.get("custom_settings") if isinstance(inputs, dict) else None
+            if isinstance(existing, dict):
+                ours = {key: existing[key] for key in _PASSTHROUGH_KEYS
+                        if existing.get(key) not in (None, "")}
+                if ours:
+                    parsed = dict(parsed or {})
+                    parsed.update(ours)
+        except Exception:
+            _log("could not carry the RefMod payload through custom-settings validation; this "
+                 "task would run without its mods:\n" + traceback.format_exc())
+        return parsed, error
+
+    setattr(patched_collect, _PASSTHROUGH_MARKER, True)
+    refused = set_global("collect_custom_settings_from_inputs", patched_collect)
+    if isinstance(refused, str) and refused.strip():
+        return f"Wan2GP refused to install the custom-settings passthrough: {refused}"
+    setattr(install_custom_settings_passthrough, _PASSTHROUGH_MARKER, True)
+    return None
 
     if getattr(FamilyHandler, _VALIDATE_PATCH_MARKER, False):
         return
@@ -1808,9 +1883,6 @@ def _install_fl2va_hooks(Pipeline) -> None:
 VISUAL_COND_TIMESTEP_DEFAULT = 0.999   # MINIMAX_H3_KEYFRAME_NOISE_AUG; the real one is read at runtime
 REF_INFLUENCE_KEY = "_h3refmod_influence"   # rides in the ref entry; _prepared_references ignores unknown keys
 
-# Spans for the reference rows of the generation currently inside forward().
-# Set by patched_forward, read by the _keyframe_timesteps patch, cleared in a
-# finally -- it holds plain numbers, never a pipeline (see _ACTIVE).
 # (start, stop, timestep) spans into layout.video_indices, recorded by
 # _condition_influence when it builds the condition rows and read by the
 # _keyframe_timesteps hook. One pass's worth: replaced at the next
